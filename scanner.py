@@ -1,4 +1,7 @@
 import os
+import re
+import io
+import csv
 import gzip
 import json
 import time
@@ -16,15 +19,19 @@ TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 RUN_MINUTES = int(os.getenv("RUN_MINUTES", "205"))
 
 # ================= STRATEGY PARAMETERS =================
+MIN_LEVERAGE = 5.0           # Only track stocks with >= 5x intraday (MIS) leverage
 WINDOW_SECONDS = 60          # Rolling 60-second detection window
 PRICE_SPIKE_PCT = 1.2        # Minimum % move within 60 seconds
 VOLUME_MULTIPLIER = 3.0      # Current 1-min vol vs avg 1-min vol
 MIN_1M_VALUE_CR = 0.5        # Ignore illiquid spikes (under ₹50 Lakh in 60s)
 COOLDOWN_SECONDS = 300       # 5-minute cooldown per stock after alert
+MAX_INSTRUMENTS = 1990       # Upstox V3 free 'full' mode limit is 2,000 keys
 # =======================================================
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+UPSTOX_DOCS_URL = "https://upstox.com/developer/api-documentation/instruments/"
+NIFTY_500_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
 
 tick_history = defaultdict(deque)
 vol_baseline = defaultdict(lambda: deque(maxlen=15))
@@ -43,7 +50,12 @@ def send_telegram_async(message: str):
         try:
             requests.post(
                 url,
-                json={"chat_id": TG_CHAT_ID, "text": message, "parse_mode": "Markdown"},
+                json={
+                    "chat_id": TG_CHAT_ID,
+                    "text": message,
+                    "parse_mode": "Markdown",
+                    "disable_web_page_preview": True,
+                },
                 timeout=3,
             )
         except Exception as e:
@@ -52,31 +64,98 @@ def send_telegram_async(message: str):
     threading.Thread(target=_post, daemon=True).start()
 
 
-def load_fno_equity_keys() -> dict:
-    print("Downloading Upstox NSE Instrument Master...")
-    resp = requests.get(NSE_INSTRUMENTS_URL, timeout=60)
+def fetch_json_gz(url: str):
+    resp = requests.get(url, timeout=60)
     resp.raise_for_status()
-    data = json.loads(gzip.decompress(resp.content).decode("utf-8"))
+    return json.loads(gzip.decompress(resp.content).decode("utf-8"))
 
-    fno_underlyings = {
+
+def find_upstox_mis_urls() -> list:
+    candidates = [
+        "https://assets.upstox.com/market-quote/instruments/MIS/NSE.json.gz",
+        "https://assets.upstox.com/market-quote/instruments/exchange/NSE_MIS.json.gz",
+    ]
+    try:
+        html = requests.get(UPSTOX_DOCS_URL, timeout=15).text
+        found = re.findall(
+            r"https://assets\.upstox\.com/[^\s\"'<>]*?mis[^\s\"'<>]*?nse[^\s\"'<>]*?\.json\.gz|"
+            r"https://assets\.upstox\.com/[^\s\"'<>]*?nse[^\s\"'<>]*?mis[^\s\"'<>]*?\.json\.gz",
+            html,
+            flags=re.IGNORECASE,
+        )
+        for url in found:
+            if url not in candidates:
+                candidates.insert(0, url)
+    except Exception:
+        pass
+    return candidates
+
+
+def load_5x_mis_equity_keys() -> tuple[dict, str]:
+    """Loads all NSE stocks with >= 5x intraday (MIS) leverage from Upstox."""
+    # 1. Try Upstox official MIS Instruments file (contains exact intraday_leverage)
+    for mis_url in find_upstox_mis_urls():
+        try:
+            print(f"Checking Upstox MIS file: {mis_url}")
+            mis_data = fetch_json_gz(mis_url)
+            mapping = {}
+            for item in mis_data:
+                if (
+                    item.get("segment") == "NSE_EQ"
+                    and item.get("instrument_type") == "EQ"
+                    and float(item.get("intraday_leverage") or 0) >= MIN_LEVERAGE
+                ):
+                    mapping[item["instrument_key"]] = item["trading_symbol"]
+            if mapping:
+                print(f"Loaded {len(mapping)} NSE 5x MIS stocks from Upstox MIS file.")
+                return dict(list(mapping.items())[:MAX_INSTRUMENTS]), "Upstox Official 5x MIS List"
+        except Exception as e:
+            print(f"MIS URL skipped ({mis_url}): {e}")
+
+    # 2. Fallback: Download NSE.json.gz and load Nifty 500 + all F&O cash stocks
+    print("Falling back to Nifty 500 + F&O cash stocks (Upstox 5x intraday universe)...")
+    nse_data = fetch_json_gz(NSE_INSTRUMENTS_URL)
+
+    # Check if NSE.json.gz itself has intraday_leverage
+    direct_5x = {
+        item["instrument_key"]: item["trading_symbol"]
+        for item in nse_data
+        if item.get("segment") == "NSE_EQ"
+        and item.get("instrument_type") == "EQ"
+        and float(item.get("intraday_leverage") or 0) >= MIN_LEVERAGE
+    }
+    if direct_5x:
+        return dict(list(direct_5x.items())[:MAX_INSTRUMENTS]), "Upstox NSE 5x List"
+
+    target_symbols = {
         item.get("underlying_symbol")
-        for item in data
+        for item in nse_data
         if item.get("segment") == "NSE_FO"
         and item.get("instrument_type") == "FUT"
         and item.get("underlying_type") == "EQUITY"
     }
 
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        csv_text = requests.get(NIFTY_500_URL, headers=headers, timeout=20).text
+        for row in csv.DictReader(io.StringIO(csv_text)):
+            sym = (row.get("Symbol") or "").strip()
+            if sym:
+                target_symbols.add(sym)
+    except Exception as e:
+        print(f"Nifty 500 CSV fetch warning: {e}")
+
     mapping = {}
-    for item in data:
+    for item in nse_data:
         if (
             item.get("segment") == "NSE_EQ"
             and item.get("instrument_type") == "EQ"
-            and item.get("trading_symbol") in fno_underlyings
+            and item.get("trading_symbol") in target_symbols
         ):
             mapping[item["instrument_key"]] = item["trading_symbol"]
 
-    print(f"Loaded {len(mapping)} liquid NSE F&O cash stocks.")
-    return mapping
+    print(f"Loaded {len(mapping)} Nifty 500 + F&O stocks.")
+    return dict(list(mapping.items())[:MAX_INSTRUMENTS]), "Nifty 500 + F&O (5x Intraday)"
 
 
 def process_tick(inst_key: str, ltp: float, cum_vol: int, day_high: float, day_low: float):
@@ -129,17 +208,19 @@ def process_tick(inst_key: str, ltp: float, cum_vol: int, day_high: float, day_l
 
             tag = ""
             if direction == "UP" and day_high > 0 and ltp >= day_high * 0.999:
-                tag = "🔥 *DAY HIGH BREAKOUT*"
+                tag = "🔥 *DAY HIGH BREAKOUT*\n"
             elif direction == "DOWN" and day_low > 0 and ltp <= day_low * 1.001:
-                tag = "🧊 *DAY LOW BREAKDOWN*"
+                tag = "🧊 *DAY LOW BREAKDOWN*\n"
 
+            chart_url = f"https://in.tradingview.com/chart/?symbol=NSE:{symbol}"
             msg = (
-                f"{emoji} *{symbol}* (`NSE`)\n"
-                f"{tag}\n"
+                f"{emoji} *{symbol}* (`NSE 5x`)\n"
+                f"{tag}"
                 f"• 60s Move: *{pct_change:+.2f}%*\n"
                 f"• LTP: *₹{ltp:.2f}*\n"
                 f"• Vol Surge: *{rvol:.1f}x* avg (₹{value_cr:.2f} Cr / 60s)\n"
-                f"• Time: `{now_ist().strftime('%H:%M:%S')} IST`"
+                f"• Time: `{now_ist().strftime('%H:%M:%S')} IST`\n"
+                f"• [Open Chart]({chart_url})"
             )
             print(msg.replace("*", ""))
             send_telegram_async(msg)
@@ -148,7 +229,7 @@ def process_tick(inst_key: str, ltp: float, cum_vol: int, day_high: float, day_l
 def main():
     global key_to_symbol
     start_time = time.time()
-    key_to_symbol = load_fno_equity_keys()
+    key_to_symbol, source_label = load_5x_mis_equity_keys()
     instrument_keys = list(key_to_symbol.keys())
 
     configuration = upstox_client.Configuration()
@@ -159,11 +240,16 @@ def main():
     streamer.auto_reconnect(True, 10, 5)
 
     def on_open():
-        print(f"Upstox V3 Connected! Tracking {len(instrument_keys)} stocks...")
-        streamer.subscribe(instrument_keys, "full")
+        print(f"Upstox V3 Connected! Subscribing to {len(instrument_keys)} 5x stocks...")
+        # Subscribe in batches of 500 for stable WebSocket framing
+        for i in range(0, len(instrument_keys), 500):
+            streamer.subscribe(instrument_keys[i : i + 500], "full")
+            time.sleep(0.2)
         send_telegram_async(
-            f"✅ *Upstox Cloud Scanner Live*\n"
-            f"Tracking {len(instrument_keys)} F&O stocks ({now_ist().strftime('%H:%M')} IST)."
+            f"✅ *Upstox 5x Scanner Live*\n"
+            f"• Tracking *{len(instrument_keys)}* stocks\n"
+            f"• Source: `{source_label}`\n"
+            f"• Started: `{now_ist().strftime('%H:%M')} IST`"
         )
 
     def on_message(message):
