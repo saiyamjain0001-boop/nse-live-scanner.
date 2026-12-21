@@ -18,34 +18,44 @@ TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 RUN_MINUTES = int(os.getenv("RUN_MINUTES", "205"))
 
-# ================= QUALITY & LIQUIDITY FILTERS =================
-MIN_LEVERAGE = 5.0            # Only track >= 5x intraday (MIS) stocks
-MIN_DAY_TURNOVER_CR = 10.0    # Stock must have >= ₹10 Cr traded today
-MAX_SPREAD_PCT = 0.15         # Max 0.15% bid-ask spread (high liquidity only)
-COOLDOWN_SECONDS = 900        # 15-minute cooldown per stock after an alert
-MAX_INSTRUMENTS = 1990        # Upstox V3 free 'full' mode limit
-MAX_HISTORY_SECONDS = 960     # Keep 16 mins of tick data for 1m/3m/5m/15m
+# ================= V2.0 INSTITUTIONAL FILTERS =================
+BENCHMARK_KEY = "NSE_INDEX|Nifty 500"
+MIN_LEVERAGE = 5.0            # Only >= 5x intraday (MIS) stocks
+MIN_DAY_TURNOVER_CR = 10.0    # >= ₹10 Cr traded today
+MAX_SPREAD_PCT = 0.15         # <= 0.15% bid-ask spread
+MIN_RS_PCT = 1.0              # Must beat/lag Nifty 500 by >= 1.0%
+MIN_OB_RATIO = 1.05           # Top-5 Bid/Ask imbalance confirmation
+MIDDAY_MIN_RVOL = 5.5         # Stricter volume gate during 11:30–13:45 chop
+COOLDOWN_SECONDS = 900        # 15-minute cooldown per stock
+MAX_INSTRUMENTS = 1989        # Leave 1 slot for Nifty 500 benchmark
+MAX_HISTORY_SECONDS = 960     # 16 mins of tick history for 1m/3m/5m/15m
 
 # Timeframe rules: (seconds, label, min_pct_move, min_rvol, min_window_cr)
 TIMEFRAMES = [
-    (900, "15m", 2.8, 2.5, 15.0),
-    (300, "5m",  2.0, 3.0,  7.0),
-    (180, "3m",  1.5, 3.5,  4.5),
-    (60,  "1m",  1.0, 4.0,  2.0),
+    (900, "15m", 2.5, 2.5, 15.0),
+    (300, "5m",  1.8, 3.0,  7.0),
+    (180, "3m",  1.4, 3.5,  4.5),
+    (60,  "1m",  0.9, 3.5,  2.0),
 ]
-# ===============================================================
+# ==============================================================
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 UPSTOX_DOCS_URL = "https://upstox.com/developer/api-documentation/instruments/"
 NIFTY_500_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
+MOMENTUM_50_URL = "https://www.niftyindices.com/IndexConstituent/ind_nifty500Momentum50_list.csv"
 
 tick_history = defaultdict(deque)
 vol_baseline = defaultdict(lambda: deque(maxlen=20))
 last_alert_time = {}
 last_minute_bucket = {}
 last_minute_vol = {}
+orb_levels = {}          # symbol -> {"high": float, "low": float}
+orb_triggered = set()    # symbols that already fired 15m ORB today
+vwap_touch_ts = {}       # symbol -> last timestamp price touched within 0.25% of VWAP
 key_to_symbol = {}
+momentum50_set = set()
+nifty500_day_pct = 0.0   # Live Nifty 500 % change vs previous close
 
 
 def now_ist():
@@ -78,6 +88,21 @@ def fetch_json_gz(url: str):
     return json.loads(gzip.decompress(resp.content).decode("utf-8"))
 
 
+def fetch_csv_symbols(url: str) -> set:
+    symbols = set()
+    try:
+        csv_text = requests.get(
+            url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20
+        ).text
+        for row in csv.DictReader(io.StringIO(csv_text)):
+            sym = (row.get("Symbol") or "").strip()
+            if sym:
+                symbols.add(sym)
+    except Exception:
+        pass
+    return symbols
+
+
 def find_upstox_mis_urls() -> list:
     candidates = [
         "https://assets.upstox.com/market-quote/instruments/MIS/NSE.json.gz",
@@ -99,8 +124,11 @@ def find_upstox_mis_urls() -> list:
     return candidates
 
 
-def load_5x_mis_equity_keys() -> tuple[dict, str]:
-    """Loads all NSE stocks with >= 5x intraday (MIS) leverage."""
+def load_universe() -> tuple[dict, str]:
+    """Loads 5x MIS + Nifty 500 + F&O equities and flags Nifty500 Momentum 50."""
+    global momentum50_set
+    momentum50_set = fetch_csv_symbols(MOMENTUM_50_URL)
+
     for mis_url in find_upstox_mis_urls():
         try:
             mis_data = fetch_json_gz(mis_url)
@@ -124,17 +152,8 @@ def load_5x_mis_equity_keys() -> tuple[dict, str]:
         and item.get("instrument_type") == "FUT"
         and item.get("underlying_type") == "EQUITY"
     }
-
-    try:
-        csv_text = requests.get(
-            NIFTY_500_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20
-        ).text
-        for row in csv.DictReader(io.StringIO(csv_text)):
-            sym = (row.get("Symbol") or "").strip()
-            if sym:
-                target_symbols.add(sym)
-    except Exception:
-        pass
+    target_symbols.update(fetch_csv_symbols(NIFTY_500_URL))
+    target_symbols.update(momentum50_set)
 
     mapping = {
         item["instrument_key"]: item["trading_symbol"]
@@ -147,7 +166,6 @@ def load_5x_mis_equity_keys() -> tuple[dict, str]:
 
 
 def get_window_stats(history: deque, now: float, window_sec: int, ltp: float, cum_vol: int):
-    """Returns (pct_change, vol_in_window, value_cr) if enough history exists."""
     target_ts = now - window_sec
     if not history or (now - history[0][0]) < window_sec * 0.85:
         return None
@@ -168,26 +186,68 @@ def get_window_stats(history: deque, now: float, window_sec: int, ltp: float, cu
     return pct, vol, val_cr
 
 
+def calculate_trade_plan(ltp: float, vwap: float, is_bullish: bool):
+    """Calculates structural Stop-Loss (VWAP or 0.8% capped) and 1:2 R:R Target."""
+    if is_bullish:
+        vwap_sl = vwap * 0.999 if vwap > 0 else ltp * 0.992
+        min_sl = ltp * 0.988   # max 1.2% risk
+        max_sl = ltp * 0.996   # min 0.4% room
+        sl = max(min_sl, min(max_sl, vwap_sl))
+        risk = ltp - sl
+        target = ltp + (2.0 * risk)
+    else:
+        vwap_sl = vwap * 1.001 if vwap > 0 else ltp * 1.008
+        max_sl = ltp * 1.012   # max 1.2% risk
+        min_sl = ltp * 1.004   # min 0.4% room
+        sl = min(max_sl, max(min_sl, vwap_sl))
+        risk = sl - ltp
+        target = ltp - (2.0 * risk)
+
+    risk_pct = (risk / ltp) * 100.0
+    return sl, target, risk_pct
+
+
 def process_tick(
     inst_key: str,
     ltp: float,
+    prev_close: float,
     cum_vol: int,
     vwap: float,
     day_high: float,
     day_low: float,
     spread_pct: float,
+    bid_qty: int,
+    ask_qty: int,
 ):
     now = time.time()
     symbol = key_to_symbol.get(inst_key)
     if not symbol or ltp <= 0 or cum_vol <= 0:
         return
 
+    ist_now = now_ist()
+    hm = (ist_now.hour, ist_now.minute)
+
+    # Record 15-Minute Opening Range (9:15 - 9:30 AM IST)
+    if (9, 15) <= hm < (9, 30):
+        lvl = orb_levels.get(symbol)
+        if not lvl:
+            orb_levels[symbol] = {"high": ltp, "low": ltp}
+        else:
+            if ltp > lvl["high"]:
+                lvl["high"] = ltp
+            if ltp < lvl["low"]:
+                lvl["low"] = ltp
+
+    # Track recent VWAP touch for Pullback & Bounce setup
+    if vwap > 0 and abs(ltp - vwap) / vwap <= 0.0025:
+        vwap_touch_ts[symbol] = now
+
+    # Maintain tick history & 1-minute volume baseline
     history = tick_history[symbol]
     history.append((now, ltp, cum_vol))
     while history and (now - history[0][0]) > MAX_HISTORY_SECONDS:
         history.popleft()
 
-    # Update 1-minute volume baseline
     current_minute = int(now // 60)
     prev_min = last_minute_bucket.get(symbol)
     if prev_min is None:
@@ -200,27 +260,28 @@ def process_tick(
         last_minute_bucket[symbol] = current_minute
         last_minute_vol[symbol] = cum_vol
 
-    # Wait for 8 minutes of volume baseline + skip first 10 mins of market open noise
-    ist_now = now_ist()
-    if ist_now.hour == 9 and ist_now.minute < 25:
+    # Session Time-Window Gate: No alerts before 9:30 AM or after 3:00 PM IST
+    if hm < (9, 30) or hm >= (15, 0):
         return
     if len(vol_baseline[symbol]) < 8:
         return
     if now - last_alert_time.get(symbol, 0) < COOLDOWN_SECONDS:
         return
 
-    # Strict Liquidity Filters
+    # Strict Liquidity Gates
     day_turnover_cr = (cum_vol * ltp) / 1e7
-    if day_turnover_cr < MIN_DAY_TURNOVER_CR:
-        return
-    if spread_pct > MAX_SPREAD_PCT:
+    if day_turnover_cr < MIN_DAY_TURNOVER_CR or spread_pct > MAX_SPREAD_PCT:
         return
 
     avg_1m_vol = sum(vol_baseline[symbol]) / len(vol_baseline[symbol])
     if avg_1m_vol <= 0:
         return
 
-    # Calculate 1m, 3m, 5m, 15m snapshot
+    is_midday_chop = (11, 30) <= hm < (13, 45)
+    day_pct = ((ltp - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+    rs_vs_n500 = day_pct - nifty500_day_pct
+
+    # Calculate 1m, 3m, 5m, 15m snapshots
     tf_snapshots = {}
     triggered = None
 
@@ -232,13 +293,24 @@ def process_tick(
         rvol = (vol / (sec / 60.0)) / avg_1m_vol
         tf_snapshots[label] = pct
 
+        eff_rvol = max(min_rvol, MIDDAY_MIN_RVOL) if is_midday_chop else min_rvol
         if (
             triggered is None
             and abs(pct) >= min_pct
-            and rvol >= min_rvol
+            and rvol >= eff_rvol
             and val_cr >= min_cr
         ):
             triggered = (label, pct, rvol, val_cr)
+
+    # Check VWAP Pullback & Bounce even if 1m candle is modest (0.5% bounce)
+    if not triggered and (now - vwap_touch_ts.get(symbol, 0)) <= 180:
+        stats_1m = get_window_stats(history, now, 60, ltp, cum_vol)
+        if stats_1m:
+            p1, v1, cr1 = stats_1m
+            rvol1 = v1 / avg_1m_vol
+            min_pb_rvol = MIDDAY_MIN_RVOL if is_midday_chop else 2.5
+            if abs(p1) >= 0.5 and rvol1 >= min_pb_rvol and cr1 >= 1.5 and abs(day_pct) >= 1.5:
+                triggered = ("1m", p1, rvol1, cr1)
 
     if not triggered:
         return
@@ -246,57 +318,92 @@ def process_tick(
     tf_label, pct_change, rvol, val_cr = triggered
     is_bullish = pct_change > 0
 
-    # Strict VWAP Alignment Gate (No counter-VWAP traps)
+    # 1. Strict VWAP Alignment Gate
     if vwap > 0:
         if is_bullish and ltp <= vwap:
             return
         if not is_bullish and ltp >= vwap:
             return
 
-    # Count how many timeframes agree with the direction
+    # 2. Nifty 500 Relative Strength Gate
+    if is_bullish and rs_vs_n500 < MIN_RS_PCT:
+        return
+    if not is_bullish and rs_vs_n500 > -MIN_RS_PCT:
+        return
+
+    # 3. Top-5 Orderbook Imbalance Gate
+    ob_ratio = 1.0
+    if bid_qty > 0 and ask_qty > 0:
+        ob_ratio = (bid_qty / ask_qty) if is_bullish else (ask_qty / bid_qty)
+        if ob_ratio < MIN_OB_RATIO:
+            return
+
     aligned_tfs = sum(
         1 for p in tf_snapshots.values() if (p > 0.3 if is_bullish else p < -0.3)
     )
 
-    # Classify High-Quality Setup Basis
+    # 4. Classify High-Conviction Setup
     setup_basis = None
-    if is_bullish and day_high > 0 and ltp >= day_high * 0.9985:
+    orb = orb_levels.get(symbol)
+    if (
+        orb
+        and symbol not in orb_triggered
+        and is_bullish
+        and ltp > orb["high"]
+        and rvol >= 3.5
+    ):
+        setup_basis = "⚡ 15m OPENING RANGE BREAKOUT (ORB)"
+        orb_triggered.add(symbol)
+    elif (
+        orb
+        and symbol not in orb_triggered
+        and not is_bullish
+        and ltp < orb["low"]
+        and rvol >= 3.5
+    ):
+        setup_basis = "⚡ 15m OPENING RANGE BREAKDOWN (ORB)"
+        orb_triggered.add(symbol)
+    elif (
+        (now - vwap_touch_ts.get(symbol, 0)) <= 180
+        and abs(day_pct) >= 1.5
+        and abs(rs_vs_n500) >= 1.2
+    ):
+        setup_basis = "🎯 VWAP PULLBACK & BOUNCE" if is_bullish else "🎯 VWAP PULLBACK & REJECTION"
+    elif is_bullish and day_high > 0 and ltp >= day_high * 0.9985:
         setup_basis = "🔥 HIGH-VOLUME DAY HIGH BREAKOUT"
     elif not is_bullish and day_low > 0 and ltp <= day_low * 1.0015:
         setup_basis = "🧊 HIGH-VOLUME DAY LOW BREAKDOWN"
-    elif is_bullish and rvol >= 4.0 and aligned_tfs >= 2:
-        setup_basis = "🚀 INSTITUTIONAL MOMENTUM SURGE"
-    elif not is_bullish and rvol >= 4.0 and aligned_tfs >= 2:
-        setup_basis = "🔻 INSTITUTIONAL SELL-OFF / DISTRIBUTION"
+    elif rvol >= 4.0 and aligned_tfs >= 2:
+        setup_basis = (
+            "🚀 INSTITUTIONAL MTF SURGE" if is_bullish else "🔻 INSTITUTIONAL MTF DISTRIBUTION"
+        )
 
-    # Reject if it doesn't match a high-conviction setup
     if not setup_basis:
         return
 
     last_alert_time[symbol] = now
-    vwap_status = (
-        f"Above VWAP (+{((ltp - vwap) / vwap) * 100:.2f}%)"
-        if (vwap > 0 and is_bullish)
-        else f"Below VWAP ({((ltp - vwap) / vwap) * 100:.2f}%)"
-        if vwap > 0
-        else "N/A"
-    )
 
-    mtf_line = " | ".join(
-        f"{k}: `{v:+.2f}%`" for k, v in tf_snapshots.items()
-    )
+    # Setup Grading (A+ vs A)
+    index_aligned = (nifty500_day_pct >= -0.1) if is_bullish else (nifty500_day_pct <= 0.1)
+    is_a_plus = abs(rs_vs_n500) >= 1.5 and index_aligned and ob_ratio >= 1.25 and rvol >= 4.0
+    grade = "🏆 A+ SETUP" if is_a_plus else "✅ A SETUP"
+    mom_badge = " | ⚡ MOM50" if symbol in momentum50_set else ""
+
+    sl, target, risk_pct = calculate_trade_plan(ltp, vwap, is_bullish)
+    mtf_line = " | ".join(f"{k}: `{v:+.2f}%`" for k, v in tf_snapshots.items())
     chart_url = f"https://in.tradingview.com/chart/?symbol=NSE:{symbol}"
 
     msg = (
-        f"*{symbol}* (`NSE 5x` | Liquid)\n"
+        f"*{symbol}* (`NSE 5x`{mom_badge}) — *{grade}*\n"
         f"{setup_basis}\n"
-        f"⏱ *Trigger Timeframe:* `{tf_label} Momentum`\n"
-        f"🕒 *Alert Time:* `{ist_now.strftime('%H:%M:%S')} IST`\n"
-        f"• *Move ({tf_label}):* `{pct_change:+.2f}%` | *LTP:* `₹{ltp:.2f}`\n"
-        f"• *Volume:* `{rvol:.1f}x` avg (`₹{val_cr:.2f} Cr` in {tf_label})\n"
-        f"• *Day Turnover:* `₹{day_turnover_cr:.1f} Cr` | *Spread:* `{spread_pct:.2f}%`\n"
-        f"• *VWAP:* {vwap_status}\n"
+        f"⏱ *Trigger:* `{tf_label} Momentum` | 🕒 `{ist_now.strftime('%H:%M:%S')} IST`\n"
+        f"• *Move ({tf_label}):* `{pct_change:+.2f}%` | *Day:* `{day_pct:+.2f}%`\n"
+        f"• *Rel Strength:* `{rs_vs_n500:+.2f}% vs Nifty 500` (`{nifty500_day_pct:+.2f}%`)\n"
+        f"• *Volume:* `{rvol:.1f}x` avg (`₹{val_cr:.2f} Cr` in {tf_label}) | *Day:* `₹{day_turnover_cr:.1f} Cr`\n"
+        f"• *Orderbook:* `{ob_ratio:.2f}x` imbalance | *Spread:* `{spread_pct:.2f}%`\n"
         f"• *MTF:* {mtf_line}\n"
+        f"📐 *Trade Plan (1:2 R:R)*\n"
+        f"• *Entry:* `₹{ltp:.2f}` | *SL:* `₹{sl:.2f}` (`-{risk_pct:.2f}%`) | *Target:* `₹{target:.2f}`\n"
         f"• [Open TradingView Chart]({chart_url})"
     )
     print(msg.replace("*", "").replace("`", ""))
@@ -304,10 +411,10 @@ def process_tick(
 
 
 def main():
-    global key_to_symbol
+    global key_to_symbol, nifty500_day_pct
     start_time = time.time()
-    key_to_symbol, source_label = load_5x_mis_equity_keys()
-    instrument_keys = list(key_to_symbol.keys())
+    key_to_symbol, source_label = load_universe()
+    instrument_keys = list(key_to_symbol.keys()) + [BENCHMARK_KEY]
 
     configuration = upstox_client.Configuration()
     configuration.access_token = ACCESS_TOKEN
@@ -321,32 +428,52 @@ def main():
             streamer.subscribe(instrument_keys[i : i + 500], "full")
             time.sleep(0.2)
         send_telegram_async(
-            f"✅ *Pro Quality Scanner Live (1m/3m/5m/15m)*\n"
-            f"• Universe: *{len(instrument_keys)}* stocks (`{source_label}`)\n"
-            f"• Filters: `≥₹10Cr Day Vol` | `VWAP Aligned` | `≤0.15% Spread`\n"
-            f"• Started: `{now_ist().strftime('%H:%M')} IST`"
+            f"✅ *V2.0 Institutional Scanner Live*\n"
+            f"• Universe: *{len(key_to_symbol)}* stocks (`{source_label}`) + `Nifty 500`\n"
+            f"• Setups: `15m ORB` | `VWAP Pullback` | `Day H/L` | `MTF Surge`\n"
+            f"• Gates: `RS ≥1% vs N500` | `≥₹10Cr` | `Orderbook` | `Midday Chop Filter`\n"
+            f"• Active Window: `09:30 – 15:00 IST` (Started `{now_ist().strftime('%H:%M')} IST`)"
         )
 
     def on_message(message):
+        global nifty500_day_pct
         feeds = message.get("feeds", {})
         for inst_key, feed_data in feeds.items():
             try:
-                market_ff = feed_data.get("fullFeed", {}).get("marketFF", {})
+                full_feed = feed_data.get("fullFeed", {})
+
+                # Update live Nifty 500 Benchmark
+                if inst_key == BENCHMARK_KEY:
+                    idx_ff = full_feed.get("indexFF") or full_feed.get("marketFF") or {}
+                    ltpc = idx_ff.get("ltpc", {})
+                    idx_ltp = float(ltpc.get("ltp", 0))
+                    idx_cp = float(ltpc.get("cp", 0))
+                    if idx_ltp > 0 and idx_cp > 0:
+                        nifty500_day_pct = ((idx_ltp - idx_cp) / idx_cp) * 100.0
+                    continue
+
+                market_ff = full_feed.get("marketFF", {})
                 if not market_ff:
                     continue
 
-                ltp = float(market_ff.get("ltpc", {}).get("ltp", 0))
+                ltpc = market_ff.get("ltpc", {})
+                ltp = float(ltpc.get("ltp", 0))
+                prev_close = float(ltpc.get("cp", 0))
                 cum_vol = int(market_ff.get("vtt", 0))
                 vwap = float(market_ff.get("atp", 0))
 
-                # Extract Bid-Ask Spread for liquidity check
+                # Extract Bid-Ask Spread & Top-5 Orderbook Imbalance
                 spread_pct = 0.0
+                bid_qty, ask_qty = 0, 0
                 quotes = market_ff.get("marketLevel", {}).get("bidAskQuote", [])
                 if quotes and ltp > 0:
                     bid = float(quotes[0].get("bidP", 0))
                     ask = float(quotes[0].get("askP", 0))
                     if bid > 0 and ask > 0:
                         spread_pct = ((ask - bid) / ltp) * 100.0
+                    for q in quotes[:5]:
+                        bid_qty += int(q.get("bidQ", 0))
+                        ask_qty += int(q.get("askQ", 0))
 
                 day_high, day_low = 0.0, 0.0
                 for candle in market_ff.get("marketOHLC", {}).get("ohlc", []):
@@ -357,7 +484,18 @@ def main():
                             cum_vol = int(candle.get("vol", 0))
                         break
 
-                process_tick(inst_key, ltp, cum_vol, vwap, day_high, day_low, spread_pct)
+                process_tick(
+                    inst_key,
+                    ltp,
+                    prev_close,
+                    cum_vol,
+                    vwap,
+                    day_high,
+                    day_low,
+                    spread_pct,
+                    bid_qty,
+                    ask_qty,
+                )
             except Exception as e:
                 print(f"[Tick Error - {inst_key}] {e}")
 
@@ -380,7 +518,7 @@ def main():
 
             if elapsed_mins >= RUN_MINUTES or market_over:
                 if market_over:
-                    send_telegram_async("🛑 *Market Closed (3:31 PM IST).* Scanner stopped.")
+                    send_telegram_async("🛑 *Market Closed (3:31 PM IST).* V2.0 Scanner stopped.")
                 streamer.disconnect()
                 os._exit(0)
             time.sleep(20)
