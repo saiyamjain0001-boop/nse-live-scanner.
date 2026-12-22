@@ -26,7 +26,8 @@ MAX_SPREAD_PCT = 0.15         # <= 0.15% bid-ask spread
 MIN_RS_PCT = 1.0              # Momentum setups: beat/lag Nifty 500 by >= 1.0%
 MIN_OB_RATIO = 1.05           # Top-5 Bid/Ask imbalance confirmation
 MIDDAY_MIN_RVOL = 5.5         # Stricter volume gate during 11:30–13:45 chop
-REVERSAL_MIN_DAY_PCT = 5.0    # 15m Doji/Hammer reversal requires >= 5% day move
+MOMENTUM_MIN_DAY_PCT = 3.0    # Momentum setups require >= 3% intraday move
+REVERSAL_MIN_DAY_PCT = 5.0    # 15m Doji/Hammer reversal requires >= 5% intraday move
 COOLDOWN_SECONDS = 900        # 15-minute cooldown per stock
 MAX_INSTRUMENTS = 1989        # Leave 1 slot for Nifty 500 benchmark
 MAX_HISTORY_SECONDS = 960     # 16 mins of tick history for 1m/3m/5m/15m
@@ -391,7 +392,7 @@ def process_tick(
     day_turnover_cr = (cum_vol * ltp) / 1e7
     day_pct = ((ltp - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
 
-    # 1) Always update 15m candle & check Doji/Hammer/Inverted Hammer reversal trigger
+    # 1) Always update 15m candle & check Doji/Hammer/Inverted Hammer reversal trigger (>=5% move)
     update_15m_candle_and_check_reversal(
         symbol, ltp, day_pct, day_high, day_low, day_turnover_cr, spread_pct, vwap, ist_now, now
     )
@@ -437,8 +438,10 @@ def process_tick(
     if now - last_alert_time.get(symbol, 0) < COOLDOWN_SECONDS:
         return
 
-    # Strict Liquidity Gates
+    # Strict Liquidity & >=3% Intraday Move Gate for Momentum Setups
     if day_turnover_cr < MIN_DAY_TURNOVER_CR or spread_pct > MAX_SPREAD_PCT:
+        return
+    if abs(day_pct) < MOMENTUM_MIN_DAY_PCT:
         return
 
     avg_1m_vol = sum(vol_baseline[symbol]) / len(vol_baseline[symbol])
@@ -476,7 +479,7 @@ def process_tick(
             p1, v1, cr1 = stats_1m
             rvol1 = v1 / avg_1m_vol
             min_pb_rvol = MIDDAY_MIN_RVOL if is_midday_chop else 2.5
-            if abs(p1) >= 0.5 and rvol1 >= min_pb_rvol and cr1 >= 1.5 and abs(day_pct) >= 1.5:
+            if abs(p1) >= 0.5 and rvol1 >= min_pb_rvol and cr1 >= 1.5:
                 triggered = ("1m", p1, rvol1, cr1)
 
     if not triggered:
@@ -532,7 +535,6 @@ def process_tick(
         orb_triggered.add(symbol)
     elif (
         (now - vwap_touch_ts.get(symbol, 0)) <= 180
-        and abs(day_pct) >= 1.5
         and abs(rs_vs_n500) >= 1.2
     ):
         setup_basis = "🎯 VWAP PULLBACK & BOUNCE" if is_bullish else "🎯 VWAP PULLBACK & REJECTION"
@@ -603,8 +605,8 @@ def main():
             f"✅ *V2.5 Institutional + 15m Reversal Scanner Live*\n"
             f"• Universe: *{len(key_to_symbol)}* stocks (`{source_label}`) + `Nifty 500`\n"
             f"• Liquidity: `≥₹5Cr Day Turnover` | `≤0.15% Spread`\n"
-            f"• Momentum: `15m ORB` | `VWAP Pullback` | `Day H/L` | `MTF Surge`\n"
-            f"• Reversal: `15m Doji / Hammer / Inv. Hammer` (≥5% Movers, Next-Candle Break)\n"
+            f"• Momentum (≥3% Movers): `15m ORB` | `VWAP Pullback` | `Day H/L` | `MTF Surge`\n"
+            f"• Reversal (≥5% Movers): `15m Doji / Hammer / Inv. Hammer` (`Next-Candle Break`)\n"
             f"• Active Window: `09:30 – 15:00 IST` (Started `{now_ist().strftime('%H:%M')} IST`)"
         )
 
